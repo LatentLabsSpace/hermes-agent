@@ -22,7 +22,9 @@ async def test_busy_injection_preserves_original_routing_fields(route, platform,
     (tmp_path / "config.yaml").write_text(
         f"privacy:\n  redact_pii: {str(redact_pii).lower()}\n", encoding="utf-8",
     )
-    runner = GatewayRunner(config=GatewayConfig())
+    # Per-user thread sessions: a shared Discord thread never folds a message into the running
+    # turn (test_discord_sender_id.py), and this test is about the origin payload.
+    runner = GatewayRunner(config=GatewayConfig(thread_sessions_per_user=True))
     source = SessionSource(
         platform=platform, chat_id="+15551230001", thread_id="thread", user_id="+15551230002",
         chat_type="group", scope_id="scope", profile="profile", parent_chat_id="parent",

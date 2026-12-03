@@ -1736,13 +1736,23 @@ class EphemeralReply(str):
         return str.__str__(self)
 
 
+def same_sender(a: Any, b: Any) -> bool:
+    """True when two events come from the same platform account (the merged event keeps the
+    first one's ``source``, so merging two senders would attribute the second one's text to
+    the first)."""
+    sa, sb = getattr(a, "source", None), getattr(b, "source", None)
+    return (getattr(sa, "platform", None), getattr(sa, "user_id", None)) == (
+        getattr(sb, "platform", None), getattr(sb, "user_id", None))
+
+
 def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
-    replace."""
+    replace. Events from different senders never merge (the newer one takes the slot, as any
+    unmergeable follow-up does)."""
     existing = pending_messages.get(session_key)
-    if existing:
+    if existing and same_sender(existing, event):
         existing_type = getattr(existing, "message_type", None)
         existing_is_photo = existing_type == MessageType.PHOTO
         incoming_is_photo = event.message_type == MessageType.PHOTO
