@@ -26,7 +26,7 @@ from gateway.run_inbound_unauthorized import (
     unauthorized_owner_hint,
 )
 from gateway.session import (
-    SessionSource, build_session_context, is_shared_multi_user_session,
+    SessionSource, build_session_context, discord_user_id, is_shared_multi_user_session,
     neutralize_untrusted_inline_text,
 )
 from gateway.turn_lease import TurnLeaseTimeoutError
@@ -48,17 +48,45 @@ def discord_triggering_note(message_id: Any) -> str:
     )
 
 
+def discord_sender_note(user_id: Any) -> Optional[str]:
+    """Model-facing sender note for a Discord turn, or None without a usable id.
+
+    The id is the author id from the Discord message envelope (``source.user_id``), which no
+    user can edit. ``_prepend_inbound_reply_context`` writes this note at the start of the
+    turn, ahead of any quoted, backfilled or authored text, so nothing a user types can come
+    before it: an agent reads the sender only from there. Discord ids are numeric snowflakes;
+    anything else is not written at all rather than echoed into the model's view.
+    """
+    uid = discord_user_id(user_id)
+    return f"[Sender verified by the gateway: Discord user id {uid}]" if uid else None
+
+
+def _discord_sender_note_for(source: Any) -> Optional[str]:
+    if source is None or getattr(source, "platform", None) != Platform.DISCORD:
+        return None
+    return discord_sender_note(getattr(source, "user_id", None))
+
+
 def strip_discord_triggering_note(event: Any, message_text: Any) -> Any:
-    """Authored text for the durable user row: peel off exactly the note
-    ``_prepend_inbound_reply_context`` added for THIS event, if present. The note is a
-    model instruction, not something the user wrote — persisted as ``content`` it renders
-    verbatim in every transcript surface and pollutes FTS/memory (#71304, #114719). It
-    keeps riding ``message_text`` (and the replay-only ``api_content`` sidecar)."""
-    message_id = getattr(event, "message_id", None)
-    if not message_id or not isinstance(message_text, str):
+    """Authored text for the durable user row: peel off exactly the notes
+    ``_prepend_inbound_reply_context`` added for THIS event, if present (the triggering
+    message note, then the sender note). They are model instructions, not something the
+    user wrote — persisted as ``content`` they render verbatim in every transcript surface
+    and pollute FTS/memory (#71304, #114719). They keep riding ``message_text`` (and the
+    replay-only ``api_content`` sidecar)."""
+    if not isinstance(message_text, str):
         return message_text
-    prefix = f"{discord_triggering_note(message_id)}\n\n"
-    return message_text[len(prefix):] if message_text.startswith(prefix) else message_text
+    message_id = getattr(event, "message_id", None)
+    if message_id:
+        prefix = f"{discord_triggering_note(message_id)}\n\n"
+        if message_text.startswith(prefix):
+            message_text = message_text[len(prefix):]
+    sender = _discord_sender_note_for(getattr(event, "source", None))
+    if sender:
+        prefix = f"{sender}\n\n"
+        if message_text.startswith(prefix):
+            message_text = message_text[len(prefix):]
+    return message_text
 
 
 class GatewayInboundMixin:
@@ -569,8 +597,10 @@ class GatewayInboundMixin:
         """Merge *event* into the source adapter's pending slot (no-op without an adapter)."""
         from gateway.platforms.base import merge_pending_message_event
         adapter = self._delivery_adapter_for(source)
-        if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
+        if adapter and not merge_pending_message_event(
+            adapter._pending_messages, _quick_key, event, merge_text=merge_text
+        ):
+            self._enqueue_fifo(_quick_key, event, adapter)  # another sender: queue behind, never drop
 
     async def _hm_busy_slash_or_photo(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
@@ -636,7 +666,10 @@ class GatewayInboundMixin:
         """Steer mode: inject text mid-run via ``agent.steer()``, else fall back to queue semantics."""
         steer_text = (event.text or "").strip()
         steered = False
-        if self._hm_text_only(event) and steer_text and hasattr(running_agent, "steer"):
+        if (
+            self._hm_text_only(event) and steer_text and hasattr(running_agent, "steer")
+            and not self._no_fold_in(event, _quick_key)
+        ):
             try:
                 steered = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
             except Exception as exc:
@@ -1425,6 +1458,13 @@ class GatewayInboundMixin:
             # See #17916.
             if source.platform == Platform.SLACK and source.user_id:
                 _safe_user_name = f"{_safe_user_name} | Slack user <@{source.user_id}>"
+            elif source.platform == Platform.DISCORD and discord_user_id(source.user_id):
+                # Discord: the envelope id goes FIRST, written by the gateway, and the name loses
+                # the label's own delimiters, so a display name cannot imitate the id part. The
+                # authoritative copy is the sender note at the start of the turn; this label
+                # keeps each speaker's id on their own row of a shared thread's history.
+                _name = _safe_user_name.replace("[", "(").replace("]", ")").replace("|", "/")
+                _safe_user_name = f"Discord user {discord_user_id(source.user_id)} | {_name}"
             message_text = f"[{_safe_user_name}] {message_text}"
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
@@ -1579,7 +1619,8 @@ class GatewayInboundMixin:
 
     @staticmethod
     def _prepend_inbound_reply_context(event: MessageEvent, source: SessionSource, message_text: str) -> str:
-        """Prepend the reply-to pointer, then the Discord triggering-message note (outermost)."""
+        """Prepend the reply-to pointer, then the Discord sender note, then the Discord
+        triggering-message note (outermost)."""
         if getattr(event, "reply_to_text", None) and event.reply_to_message_id:
             # Always inject the reply-to pointer even when the quoted text is already in history:
             # it's disambiguation (*which* prior message), not deduplication.
@@ -1588,6 +1629,13 @@ class GatewayInboundMixin:
             reply_text = event.reply_to_text
             _who = " your previous message" if getattr(event, "reply_to_is_own_message", False) else ""
             message_text = f'[Replying to{_who}: "{reply_text}"]\n\n{message_text}'
+
+        # Discord: the verified sender id goes ahead of everything a user can influence (the
+        # reply quote, history backfill, notes, the authored text). Only gateway-written text
+        # (the triggering note below, a rendered timestamp) may precede it.
+        _sender = _discord_sender_note_for(source)
+        if _sender:
+            message_text = f"{_sender}\n\n{message_text}"
 
         # Discord: the triggering message id goes on the per-turn user message, never the cached
         # system prompt — it changes every turn and would bust the agent-cache signature. It is

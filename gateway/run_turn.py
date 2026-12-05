@@ -3804,7 +3804,8 @@ class GatewayTurnMixin:
             )
             adapter = self._delivery_adapter_for(source)
             if adapter and pending_event:
-                merge_pending_message_event(adapter._pending_messages, session_key, pending_event)
+                if not merge_pending_message_event(adapter._pending_messages, session_key, pending_event):
+                    self._enqueue_fifo(session_key, pending_event, adapter)
             elif adapter and hasattr(adapter, 'queue_message'):
                 adapter.queue_message(session_key, pending)
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}

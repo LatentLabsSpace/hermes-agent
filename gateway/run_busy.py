@@ -17,7 +17,7 @@ import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
-from gateway.platforms.base import EphemeralReply
+from gateway.platforms.base import EphemeralReply, same_sender
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
@@ -368,7 +368,8 @@ class GatewayBusySessionMixin:
         # messages arrived in ``busy_input_mode: queue``.
         existing = pending_slot.get(session_key) if isinstance(pending_slot, dict) else None
         same_security_context = existing is not None and (
-            getattr(existing, "internal", False) == getattr(event, "internal", False)
+            same_sender(existing, event)
+            and getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
             and all(
@@ -608,6 +609,26 @@ class GatewayBusySessionMixin:
             demoted_for_compression=demoted_for_compression, steered=steered, redirected=redirected,
         )
 
+    def _no_fold_in(self, event: Optional[MessageEvent], session_key: str) -> bool:
+        """True when *event* must not be folded into the running turn (steer or redirect).
+
+        In a Discord session several people share, the running turn opens with ITS sender's
+        verified note, so a folded-in message from someone else would run under that note.
+        Every caller then falls back to giving the message its own turn (queue, or interrupt
+        without redirect), which carries its own sender note.
+        """
+        source = getattr(event, "source", None)
+        if source is None or getattr(source, "platform", None) != Platform.DISCORD:
+            return False
+        from gateway.session import is_shared_multi_user_session
+        shared = is_shared_multi_user_session(
+            source, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
+        )
+        if shared:
+            logger.info("Not folding a Discord message into the running turn of shared session %s", session_key)
+        return shared
+
     @staticmethod
     def _demote_interrupt(session_key: str, why: str) -> str:
         logger.info("Demoting busy_input_mode 'interrupt' to 'queue' for session %s because %s", session_key, why)
@@ -617,6 +638,8 @@ class GatewayBusySessionMixin:
         self, running_agent, verb: str, text: str, session_key: str, *, event: Optional[MessageEvent] = None
     ) -> bool:
         """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
+        if self._no_fold_in(event, session_key):
+            return False
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             if verb == "steer":
@@ -811,6 +834,13 @@ class GatewayBusySessionMixin:
             and self._effective_busy_text_mode(event.source) == "queue"
             and effective_mode != "steer"
         ):
+            # The adapter's queue path merges into or replaces its single pending slot; a message
+            # from another (or an unidentified) sender must neither take that sender's identity
+            # nor push it out, so it waits in the FIFO behind the slot instead.
+            _slot = getattr(adapter, "_pending_messages", {}).get(session_key)
+            if _slot is not None and not same_sender(_slot, event):
+                self._enqueue_fifo(session_key, event, adapter)
+                return True
             return False
 
         _busy_state = self._peek_session_state(session_key)
@@ -1051,6 +1081,8 @@ class GatewayBusySessionMixin:
             return _queue_fallback("Agent still starting — /steer queued for the next turn.")
         if not running_agent or not hasattr(running_agent, "steer"):
             return _queue_fallback("No active agent — /steer queued for the next turn.")
+        if self._no_fold_in(event, quick_key):
+            return _queue_fallback("Shared thread — /steer queued as its own turn.")
         try:
             accepted = self._steer_running_agent(running_agent, self._steer_text_with_origin(steer_text, event))
         except Exception as exc:
