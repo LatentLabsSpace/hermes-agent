@@ -1737,22 +1737,27 @@ class EphemeralReply(str):
 
 
 def same_sender(a: Any, b: Any) -> bool:
-    """True when two events come from the same platform account (the merged event keeps the
-    first one's ``source``, so merging two senders would attribute the second one's text to
-    the first)."""
+    """True only when two events come from the same, identified platform account. The merged
+    event keeps the first one's ``source``, so merging two senders would attribute the second
+    one's text to the first; an event with no account id is never the same sender as anything."""
     sa, sb = getattr(a, "source", None), getattr(b, "source", None)
-    return (getattr(sa, "platform", None), getattr(sa, "user_id", None)) == (
-        getattr(sb, "platform", None), getattr(sb, "user_id", None))
+    ua, ub = getattr(sa, "user_id", None), getattr(sb, "user_id", None)
+    if ua in (None, "") or ub in (None, ""):
+        return False
+    return getattr(sa, "platform", None) == getattr(sb, "platform", None) and str(ua) == str(ub)
 
 
 def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], session_key: str,
-                                event: MessageEvent, *, merge_text: bool = False) -> None:
+                                event: MessageEvent, *, merge_text: bool = False) -> bool:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
-    replace. Events from different senders never merge (the newer one takes the slot, as any
-    unmergeable follow-up does)."""
+    replace. Events from different (or unidentified) senders never merge or replace: the slot
+    is left as it is and False is returned, so the caller queues *event* behind it (the runner's
+    FIFO); True means *event* was stored or merged."""
     existing = pending_messages.get(session_key)
-    if existing and same_sender(existing, event):
+    if existing and not same_sender(existing, event):
+        return False
+    if existing:
         existing_type = getattr(existing, "message_type", None)
         existing_is_photo = existing_type == MessageType.PHOTO
         incoming_is_photo = event.message_type == MessageType.PHOTO
@@ -1784,13 +1789,14 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
             for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts"):
                 if hasattr(existing, attr):
                     delattr(existing, attr)
-            return
+            return True
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
-            return
+            return True
     pending_messages[session_key] = event
+    return True
 
 
 # Transient *connection* failures worth retrying. Plain/read/write "timeout" excluded on purpose:
@@ -4058,7 +4064,9 @@ class BasePlatformAdapter(ABC):
         # Photo bursts/albums: queue without interrupting; they run after the current task.
         if event.message_type == MessageType.PHOTO:
             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
-            merge_pending_message_event(self._pending_messages, session_key, event)
+            if not merge_pending_message_event(self._pending_messages, session_key, event):
+                self._warn_unqueued_other_sender(session_key)
+                return
             event._gateway_accepted = True
             return
         if self._is_queue_text_debounce_candidate(event):
@@ -4069,9 +4077,18 @@ class BasePlatformAdapter(ABC):
         else:
             logger.debug("[%s] New message while session %s is active — queuing follow-up "
                          "(no interrupt, will cascade after current turn)", self.name, session_key)
-            merge_pending_message_event(self._pending_messages, session_key, event,
-                                        merge_text=event.message_type == MessageType.TEXT)
+            if not merge_pending_message_event(self._pending_messages, session_key, event,
+                                               merge_text=event.message_type == MessageType.TEXT):
+                self._warn_unqueued_other_sender(session_key)
+                return
             event._gateway_accepted = True
+
+    def _warn_unqueued_other_sender(self, session_key: str) -> None:
+        # Only without a runner: the gateway runner queues another sender's follow-up in its own
+        # FIFO before this fallback is reached, so it never lands here.
+        logger.warning(
+            "[%s] Not queuing a follow-up from a different sender behind session %s's pending "
+            "message: no runner FIFO to hold it", self.name, session_key)
 
     def _get_human_delay(self) -> float:
         """Random human-like pacing delay (s) from this adapter's ``human_delay`` config range

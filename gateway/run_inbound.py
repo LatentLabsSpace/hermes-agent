@@ -54,7 +54,7 @@ def discord_sender_note(user_id: Any) -> Optional[str]:
     The id is the author id from the Discord message envelope (``source.user_id``), which no
     user can edit. ``_prepend_inbound_reply_context`` writes this note at the start of the
     turn, ahead of any quoted, backfilled or authored text, so nothing a user types can come
-    before it: the crew reads the sender only from there. Discord ids are numeric snowflakes;
+    before it: an agent reads the sender only from there. Discord ids are numeric snowflakes;
     anything else is not written at all rather than echoed into the model's view.
     """
     uid = discord_user_id(user_id)
@@ -597,8 +597,10 @@ class GatewayInboundMixin:
         """Merge *event* into the source adapter's pending slot (no-op without an adapter)."""
         from gateway.platforms.base import merge_pending_message_event
         adapter = self._delivery_adapter_for(source)
-        if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
+        if adapter and not merge_pending_message_event(
+            adapter._pending_messages, _quick_key, event, merge_text=merge_text
+        ):
+            self._enqueue_fifo(_quick_key, event, adapter)  # another sender: queue behind, never drop
 
     async def _hm_busy_slash_or_photo(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str

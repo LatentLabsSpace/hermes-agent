@@ -834,6 +834,13 @@ class GatewayBusySessionMixin:
             and self._effective_busy_text_mode(event.source) == "queue"
             and effective_mode != "steer"
         ):
+            # The adapter's queue path merges into or replaces its single pending slot; a message
+            # from another (or an unidentified) sender must neither take that sender's identity
+            # nor push it out, so it waits in the FIFO behind the slot instead.
+            _slot = getattr(adapter, "_pending_messages", {}).get(session_key)
+            if _slot is not None and not same_sender(_slot, event):
+                self._enqueue_fifo(session_key, event, adapter)
+                return True
             return False
 
         _busy_state = self._peek_session_state(session_key)
