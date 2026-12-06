@@ -359,3 +359,45 @@ async def test_no_steer_entry_point_folds_another_message_into_a_shared_discord_
     else:
         await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt" if route == "redirect" else "steer", receiver)
     assert receiver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_another_senders_follow_ups_stop_at_the_queue_cap(tmp_path, monkeypatch):
+    """Follow-ups from a second sender queue behind the first sender's slot only up to the
+    session's pending cap: at the cap they are dropped like any other follow-up, on both the
+    queue-mode text path and the priority merge path."""
+    from gateway.platforms.event import MessageType
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    runner = GatewayRunner(config=GatewayConfig())
+    owner = SessionSource(platform=Platform.DISCORD, chat_id="c1", chat_type="thread", user_id=OWNER_ID, thread_id="t1")
+    first = MessageEvent(text="one", source=owner, message_type=MessageType.TEXT)
+
+    class _Adapter:
+        _pending_messages = {"k": first}
+
+    adapter = _Adapter()
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda src: adapter)
+    monkeypatch.setattr(runner, "_is_user_authorized_for_source", lambda src: True)
+    monkeypatch.setattr(runner, "_admit_bot_message_for_source", lambda src: True)
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda src: "queue")
+    monkeypatch.setattr(runner, "_effective_busy_text_mode", lambda src: "queue")
+
+    async def _no_approval(event, key):
+        return False
+
+    monkeypatch.setattr(runner, "_route_plaintext_approval_while_busy", _no_approval)
+    cap = runner._BUSY_QUEUE_MAX_PENDING
+    for i in range(cap + 8):
+        event = MessageEvent(text=f"m{i}", source=_thread_source(), message_type=MessageType.TEXT, message_id=str(i))
+        assert await runner._handle_active_session_busy_message(event, "k") is True
+    assert runner._queue_depth("k", adapter=adapter) == cap
+    assert adapter._pending_messages["k"] is first
+    # At the cap: the priority merge path adds nothing either.
+    late = MessageEvent(text="late", source=_thread_source(), message_type=MessageType.TEXT)
+    runner._hm_merge_pending_for_source(late.source, "k", late, merge_text=True)
+    assert runner._queue_depth("k", adapter=adapter) == cap
+    assert late not in runner._overflow_queue("k")
+    # One below the cap, the next one is admitted, in order, at the tail.
+    runner._overflow_queue("k").pop()
+    runner._hm_merge_pending_for_source(late.source, "k", late, merge_text=True)
+    assert runner._queue_depth("k", adapter=adapter) == cap and runner._overflow_queue("k")[-1] is late

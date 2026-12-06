@@ -600,7 +600,8 @@ class GatewayInboundMixin:
         if adapter and not merge_pending_message_event(
             adapter._pending_messages, _quick_key, event, merge_text=merge_text
         ):
-            self._enqueue_fifo(_quick_key, event, adapter)  # another sender: queue behind, never drop
+            # Another sender: queue behind the slot (never merge or replace), under the queue cap.
+            self._enqueue_fifo_capped(_quick_key, event, adapter)
 
     async def _hm_busy_slash_or_photo(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str

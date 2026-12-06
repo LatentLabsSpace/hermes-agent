@@ -399,14 +399,20 @@ class GatewayBusySessionMixin:
             event._gateway_accepted = True
             return
 
+        self._enqueue_fifo_capped(session_key, event, adapter)
+
+    def _enqueue_fifo_capped(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
+        """``_enqueue_fifo`` behind the pending-queue cap; False (and a warning) when at the cap.
+        Every path that admits a NEW follow-up into the FIFO goes through here, so no sender can
+        grow a session's queue without bound while another sender's message holds the slot."""
         if self._queue_depth(session_key, adapter=adapter) >= self._BUSY_QUEUE_MAX_PENDING:
             logger.warning(
                 "Dropping busy-mode follow-up for session %s — pending queue at cap (%d).",
                 session_key, self._BUSY_QUEUE_MAX_PENDING,
             )
-            return
-
+            return False
         self._enqueue_fifo(session_key, event, adapter)
+        return True
 
     async def _prepare_busy_steer_text(self, event: MessageEvent) -> str:
         """Steerable text for a busy follow-up, transcribing voice-message media first.
@@ -839,8 +845,8 @@ class GatewayBusySessionMixin:
             # nor push it out, so it waits in the FIFO behind the slot instead.
             _slot = getattr(adapter, "_pending_messages", {}).get(session_key)
             if _slot is not None and not same_sender(_slot, event):
-                self._enqueue_fifo(session_key, event, adapter)
-                return True
+                self._enqueue_fifo_capped(session_key, event, adapter)
+                return True  # handled either way: queued, or dropped at the cap like any follow-up
             return False
 
         _busy_state = self._peek_session_state(session_key)
