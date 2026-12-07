@@ -372,6 +372,12 @@ _PLATFORM_NOTES = {
 }
 
 
+def discord_user_id(value: Any) -> Optional[str]:
+    """The Discord envelope author id as a plain ASCII-digit string, or None if it is not one."""
+    uid = str(value if value is not None else "").strip()
+    return uid if uid.isdigit() and uid.isascii() else None
+
+
 def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = False) -> str:
     """Build the "Current Session Context" system prompt section.
 
@@ -428,6 +434,10 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
         )
     elif src.user_name:
         lines.append(f"**User:** {_format_untrusted_prompt_value(src.user_name)}")
+        # Discord: also show the envelope id, which the user cannot edit (the name can be
+        # anything). A session that is not shared has one user, so the line is cache-stable.
+        if src.platform == Platform.DISCORD and not redact_pii and discord_user_id(src.user_id):
+            lines.append(f"**User ID:** Discord user id {discord_user_id(src.user_id)}")
     elif src.user_id:
         uid = _hash_sender_id(src.user_id) if redact_pii else src.user_id
         lines.append(f"**User ID:** {_format_untrusted_prompt_value(uid)}")
